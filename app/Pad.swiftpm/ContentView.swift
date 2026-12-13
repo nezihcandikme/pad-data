@@ -4,18 +4,10 @@ struct ContentView: View {
     @EnvironmentObject var store: Store
     @Environment(\.scenePhase) private var phase
     @State private var selection: String?
+    @State private var open: Set<String> = Set(Store.mainFolders)
     @State private var showSettings = false
-    @State private var showImport = false
-    @State private var showNew = false
-    @State private var filter: String = "All"
-
-    private var subjects: [String] { ["All"] + store.subjects }
-
-    private var visible: [Item] {
-        filter == "All" ? store.items : store.items.filter { $0.subject == filter }
-    }
-    private var todo: [Item] { visible.filter { !$0.isDone } }
-    private var history: [Item] { visible.filter { $0.isDone } }
+    @State private var importMode: ImportPDFView.Mode?
+    @State private var newKind: NewItemView.Kind?
 
     var body: some View {
         NavigationSplitView {
@@ -29,15 +21,15 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showSettings) { SettingsView() }
-        .sheet(isPresented: $showImport) { ImportPDFView(onDone: { id in selection = id }) }
-        .sheet(isPresented: $showNew) { NewQuestionView(onDone: { id in selection = id }) }
+        .sheet(item: $importMode) { mode in ImportPDFView(mode: mode, onDone: { select($0) }) }
+        .sheet(item: $newKind) { kind in NewItemView(kind: kind, onDone: { select($0) }) }
         .task {
             if !store.isConfigured { showSettings = true }
             await store.refresh()
-            if selection == nil { selection = store.items.first(where: { !$0.isDone })?.id }
+            if selection == nil { selection = store.items.first(where: { !$0.isDone && !$0.isNote })?.id }
         }
         .task(id: phase) {
-            // Look for new questions and feedback every 15 s while the app is open.
+            // Look for new questions, notes and feedback every 15 s while the app is open.
             guard phase == .active else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
@@ -45,49 +37,58 @@ struct ContentView: View {
             }
         }
         .onChange(of: store.newestID) { _, new in
-            guard let new else { return }
+            guard let new, let item = store.items.first(where: { $0.id == new }) else { return }
+            open.insert(item.folder)
             let current = store.items.first(where: { $0.id == selection })
             if current == nil || current!.isDone { selection = new }
         }
     }
 
+    private func select(_ id: String) {
+        if let item = store.items.first(where: { $0.id == id }) { open.insert(item.folder) }
+        selection = id
+    }
+
     private var sidebar: some View {
         List(selection: $selection) {
-            if !todo.isEmpty {
-                Section("To do") {
-                    ForEach(todo) { Row(item: $0).tag($0.id) }
+            ForEach(store.folders, id: \.self) { folder in
+                let all = store.items(in: folder)
+                let notes = all.filter(\.isNote)
+                let questions = all.filter { !$0.isNote }
+                let todo = questions.filter { !$0.isDone }.count
+                DisclosureGroup(isExpanded: Binding(
+                    get: { open.contains(folder) },
+                    set: { if $0 { open.insert(folder) } else { open.remove(folder) } })
+                ) {
+                    if all.isEmpty {
+                        Text("Empty").font(.callout).foregroundStyle(Theme.mute)
+                    }
+                    ForEach(notes) { Row(item: $0).tag($0.id) }
+                    ForEach(questions) { Row(item: $0).tag($0.id) }
+                } label: {
+                    HStack {
+                        Image(systemName: open.contains(folder) ? "folder.fill" : "folder")
+                            .foregroundStyle(Color(red: 0.42, green: 0.30, blue: 0.20))
+                        Text(folder).font(.headline).foregroundStyle(Theme.ink)
+                        Spacer()
+                        if todo > 0 {
+                            Text("\(todo)")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8).padding(.vertical, 2)
+                                .background(Theme.ink, in: Capsule())
+                                .foregroundStyle(Theme.paper)
+                        }
+                    }
                 }
             }
-            if !history.isEmpty {
-                Section("History") {
-                    ForEach(history) { Row(item: $0).tag($0.id) }
-                }
-            }
-            if store.items.isEmpty && !store.syncing {
-                Text(store.isConfigured ? "No questions yet. Ask Claude for some, or import your homework."
-                                        : "Connect GitHub in Settings to start.")
-                    .font(.callout).foregroundStyle(Theme.mute)
+            if !store.isConfigured {
+                Text("Connect GitHub in Settings to start.").font(.callout).foregroundStyle(Theme.mute)
             }
         }
+        .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
         .background(Theme.sidebar)
         .navigationTitle("Pad")
-        .safeAreaInset(edge: .top) {
-            if subjects.count > 2 {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(subjects, id: \.self) { s in
-                            Button(s) { filter = s }
-                                .font(.subheadline)
-                                .padding(.horizontal, 12).padding(.vertical, 6)
-                                .background(filter == s ? Theme.ink : Color.clear, in: Capsule())
-                                .foregroundStyle(filter == s ? Theme.paper : Theme.ink)
-                                .overlay(Capsule().stroke(Theme.ink.opacity(0.2)))
-                        }
-                    }.padding(.horizontal)
-                }.padding(.vertical, 6)
-            }
-        }
         .safeAreaInset(edge: .bottom) {
             HStack {
                 if let e = store.lastError {
@@ -104,11 +105,17 @@ struct ContentView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button { Task { await store.refresh() } } label: { Image(systemName: "arrow.clockwise") }
                     .disabled(store.syncing)
+                    .accessibilityLabel("Refresh")
                 Menu {
-                    Button { showImport = true } label: { Label("Import homework PDF", systemImage: "doc") }
-                    Button { showNew = true } label: { Label("New question", systemImage: "square.and.pencil") }
+                    Button { newKind = .notebook } label: { Label("New notebook", systemImage: "book.closed") }
+                    Button { importMode = .notes } label: { Label("Import slides or notes (PDF)", systemImage: "doc.richtext") }
+                    Divider()
+                    Button { importMode = .homework } label: { Label("Import homework (PDF)", systemImage: "doc") }
+                    Button { newKind = .question } label: { Label("New question", systemImage: "square.and.pencil") }
                 } label: { Image(systemName: "plus") }
+                    .accessibilityLabel("Add")
                 Button { showSettings = true } label: { Image(systemName: "gearshape") }
+                    .accessibilityLabel("Settings")
             }
         }
     }
@@ -118,7 +125,7 @@ struct ContentView: View {
             Theme.paper.ignoresSafeArea()
             VStack(spacing: 8) {
                 Image(systemName: "pencil.and.scribble").font(.system(size: 40)).foregroundStyle(Theme.mute)
-                Text("Pick a question").foregroundStyle(Theme.mute)
+                Text("Pick a question or a note").foregroundStyle(Theme.mute)
             }
         }
     }
@@ -129,19 +136,32 @@ struct Row: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Circle().fill(dotColor).frame(width: 8, height: 8)
+            if item.isNote {
+                Image(systemName: item.question.source == "claude" ? "book.closed.fill" : "book.closed")
+                    .font(.caption).foregroundStyle(Theme.mute)
+            } else {
+                Circle().fill(dotColor).frame(width: 8, height: 8)
+            }
             VStack(alignment: .leading, spacing: 2) {
-                Text(item.title).lineLimit(2).foregroundStyle(Theme.ink)
-                Text(subtitle).font(.caption).foregroundStyle(Theme.mute)
+                Text(item.title).lineLimit(2)
+                    .foregroundStyle(item.isDone ? Theme.mute : Theme.ink)
+                if !subtitle.isEmpty {
+                    Text(subtitle).font(.caption).foregroundStyle(Theme.mute)
+                }
             }
         }
         .padding(.vertical, 2)
     }
 
     private var subtitle: String {
-        var parts = [item.subject]
+        var parts: [String] = []
         if let t = item.question.topic, !t.isEmpty { parts.append(t) }
-        if let s = item.work?.seconds, s > 0 { parts.append(timeString(s)) }
+        if item.isNote {
+            let n = item.pageRefs.count
+            if n > 0 { parts.append("\(n) page\(n == 1 ? "" : "s")") }
+        } else if let s = item.work?.seconds, s > 0 {
+            parts.append(timeString(s))
+        }
         return parts.joined(separator: " · ")
     }
 

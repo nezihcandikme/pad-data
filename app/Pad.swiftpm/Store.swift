@@ -2,13 +2,14 @@ import Foundation
 import SwiftUI
 
 /// Holds everything the app knows and talks to GitHub.
+/// Work in progress stays on the iPad; it goes to GitHub only when you tap Done.
 @MainActor
 final class Store: ObservableObject {
     @Published var items: [Item] = []
     @Published var status: String = ""
     @Published var syncing = false
     @Published var lastError: String?
-    @Published var newestID: String?          // set when a new question arrives
+    @Published var newestID: String?          // set when a new question from Claude arrives
 
     @AppStorage("owner") var owner = "nezihcandikme"
     @AppStorage("repo") var repo = "pad-data"
@@ -18,13 +19,27 @@ final class Store: ObservableObject {
     var isConfigured: Bool { !token.isEmpty && !owner.isEmpty && !repo.isEmpty }
     var gh: GitHub { GitHub(owner: owner, repo: repo, branch: branch, token: token) }
 
-    /// path -> sha, from the last tree fetch (updated after our own writes)
-    private var shas: [String: String] = [:]
-    private var saveChain: Task<Void, Never>?
+    /// The four main folders, always shown in this order.
+    static let mainFolders = ["PreCalc", "Physics", "Chem", "Bio"]
+
+    private var shas: [String: String] = [:]   // path -> sha from the last tree fetch
     private var knownIDs: Set<String> = []
     private var firstLoad = true
+    private var submitChain: Task<Void, Never>?
 
-    // MARK: blob cache on disk, keyed by sha
+    // MARK: folders
+
+    var folders: [String] {
+        let extra = Set(items.map(\.folder)).subtracting(Store.mainFolders).sorted()
+        return Store.mainFolders + extra
+    }
+
+    func items(in folder: String) -> [Item] {
+        let list = items.filter { $0.folder == folder }
+        return list.filter { !$0.isDone } + list.filter { $0.isDone }
+    }
+
+    // MARK: blob cache (by sha) and local work (by question)
 
     private let cacheDir: URL = {
         let u = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("blobs")
@@ -32,15 +47,22 @@ final class Store: ObservableObject {
         return u
     }()
 
+    private func localDir(_ id: String) -> URL {
+        let u = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("work").appendingPathComponent(id)
+        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        return u
+    }
+
     private func cached(_ sha: String) -> Data? { try? Data(contentsOf: cacheDir.appendingPathComponent(sha)) }
-    private func store(_ data: Data, sha: String) { try? data.write(to: cacheDir.appendingPathComponent(sha)) }
+    private func cache(_ data: Data, sha: String) { try? data.write(to: cacheDir.appendingPathComponent(sha)) }
 
     func data(at path: String) async -> Data? {
         guard let sha = shas[path] else { return nil }
         if let d = cached(sha) { return d }
         do {
             let d = try await gh.blob(sha)
-            store(d, sha: sha)
+            cache(d, sha: sha)
             return d
         } catch {
             lastError = error.localizedDescription
@@ -48,7 +70,42 @@ final class Store: ObservableObject {
         }
     }
 
-    func has(_ path: String) -> Bool { shas[path] != nil }
+    func localDrawing(_ id: String) -> Data? { try? Data(contentsOf: localDir(id).appendingPathComponent("solution.drawing")) }
+
+    private func localWork(_ id: String) -> Work? {
+        guard let d = try? Data(contentsOf: localDir(id).appendingPathComponent("work.json")) else { return nil }
+        return try? JSONDecoder().decode(Work.self, from: d)
+    }
+
+    /// Save on the iPad only (called often while you write).
+    func saveLocal(id: String, work: Work, drawing: Data?) {
+        if let i = items.firstIndex(where: { $0.id == id }) { items[i].work = work }
+        let dir = localDir(id)
+        if let drawing { try? drawing.write(to: dir.appendingPathComponent("solution.drawing"), options: .atomic) }
+        if let d = try? JSONEncoder().encode(work) { try? d.write(to: dir.appendingPathComponent("work.json"), options: .atomic) }
+    }
+
+    /// Send the finished work to GitHub in one commit (called when you tap Done).
+    func submit(id: String, title: String, work: Work, drawing: Data, images: [Data]) {
+        saveLocal(id: id, work: work, drawing: drawing)
+        let prev = submitChain
+        submitChain = Task { @MainActor in
+            await prev?.value
+            status = "Sending to Claude…"
+            do {
+                let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                var files: [String: Data] = ["items/\(id)/solution.drawing": drawing,
+                                             "items/\(id)/work.json": try enc.encode(work)]
+                for (i, img) in images.enumerated() { files["items/\(id)/view-\(i + 1).jpg"] = img }
+                let new = try await gh.commit(files, message: title)
+                for (p, s) in new { shas[p] = s; if let d = files[p] { cache(d, sha: s) } }
+                status = "Sent \(Date().formatted(date: .omitted, time: .shortened))"
+                lastError = nil
+            } catch {
+                lastError = "Not sent: \(error.localizedDescription). Tap Done again to retry."
+            }
+        }
+    }
 
     // MARK: refresh
 
@@ -72,73 +129,33 @@ final class Store: ObservableObject {
                 var item = Item(id: id, question: q)
                 if let wd = await data(at: "items/\(id)/work.json") { item.work = try? dec.decode(Work.self, from: wd) }
                 if let fd = await data(at: "items/\(id)/feedback.json") { item.feedback = try? dec.decode(Feedback.self, from: fd) }
-                // keep local work (timer, done) if it is newer than what GitHub has
-                if let local = items.first(where: { $0.id == id })?.work,
-                   (local.updated ?? "") > (item.work?.updated ?? "") { item.work = local }
+                // work on this iPad that is newer than GitHub's wins
+                if let local = localWork(id), (local.updated ?? "") > (item.work?.updated ?? "") { item.work = local }
                 out.append(item)
             }
             out.sort { ($0.question.created ?? $0.id) > ($1.question.created ?? $1.id) }
-            let fresh = Set(out.map(\.id))
             if !firstLoad, let newest = out.first(where: { !knownIDs.contains($0.id) && $0.question.source == "claude" }) {
                 newestID = newest.id
             }
-            knownIDs = fresh
+            knownIDs = Set(out.map(\.id))
             firstLoad = false
             items = out
             lastError = nil
-            status = "Synced \(Date().formatted(date: .omitted, time: .shortened))"
+            if !status.hasPrefix("Sending") { status = "Synced \(Date().formatted(date: .omitted, time: .shortened))" }
         } catch {
             lastError = error.localizedDescription
         }
     }
 
-    // MARK: writes (serialised so commits never race each other)
-
-    private func enqueue(_ job: @escaping @MainActor () async -> Void) {
-        let prev = saveChain
-        saveChain = Task { @MainActor in
-            await prev?.value
-            await job()
-        }
-    }
-
-    private func write(_ path: String, _ data: Data, _ msg: String) async throws {
-        let newSha = try await gh.put(path, data, message: msg, sha: shas[path])
-        if !newSha.isEmpty { shas[path] = newSha; store(data, sha: newSha) }
-    }
-
-    func saveWork(id: String, work: Work, drawing: Data?, image: Data?) {
-        if let i = items.firstIndex(where: { $0.id == id }) { items[i].work = work }
-        enqueue { [weak self] in
-            guard let self else { return }
-            do {
-                if let drawing { try await self.write("items/\(id)/solution.drawing", drawing, "pad: ink \(id)") }
-                if let image { try await self.write("items/\(id)/solution.jpg", image, "pad: page \(id)") }
-                let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-                try await self.write("items/\(id)/work.json", try enc.encode(work), "pad: work \(id)")
-                self.status = "Saved \(Date().formatted(date: .omitted, time: .shortened))"
-                self.lastError = nil
-            } catch {
-                self.lastError = "Not saved: \(error.localizedDescription)"
-            }
-        }
-    }
-
-    /// Add a question you made yourself (typed or from a PDF page).
-    func addItem(id: String, question: Question, pageJPEG: Data?) async throws {
-        if let pageJPEG { try await write("items/\(id)/page.jpg", pageJPEG, "pad: import \(id)") }
+    /// Add a question you made yourself (typed or a PDF page), in one commit.
+    /// `extra` = more files for the item's folder, by name (page pictures).
+    func addItem(id: String, question: Question, files extra: [String: Data]) async throws {
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try await write("items/\(id)/question.json", try enc.encode(question), "pad: add \(id)")
+        var files: [String: Data] = ["items/\(id)/question.json": try enc.encode(question)]
+        for (name, d) in extra { files["items/\(id)/\(name)"] = d }
+        let new = try await gh.commit(files, message: "add: \(question.title ?? id)")
+        for (p, s) in new { shas[p] = s; if let d = files[p] { cache(d, sha: s) } }
         knownIDs.insert(id)
         items.insert(Item(id: id, question: question), at: 0)
-    }
-
-    func delete(_ item: Item) async {
-        // Only remove from the list locally; data stays on GitHub as history.
-        items.removeAll { $0.id == item.id }
-    }
-
-    var subjects: [String] {
-        Array(Set(items.map(\.subject))).sorted()
     }
 }

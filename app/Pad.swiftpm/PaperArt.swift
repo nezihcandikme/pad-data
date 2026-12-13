@@ -22,8 +22,15 @@ extension UIColor {
 /// Draws the paper: background, grid, imported page, Claude's figure and red marks.
 /// All coordinates are page units; `k` converts units to points.
 enum PaperArt {
+    static let pageGap: Double = 24
+
+    /// Total height (units) taken by stacked pages.
+    static func pagesHeight(_ pages: [PageArt]) -> Double {
+        pages.isEmpty ? 0 : pages.reduce(0) { $0 + $1.h } + pageGap * Double(pages.count - 1)
+    }
+
     static func draw(in ctx: CGContext, width: CGFloat, height: CGFloat, question: Question,
-                     feedback: Feedback?, pageImage: UIImage?) {
+                     feedback: Feedback?, pages: [PageArt], clip: CGRect? = nil) {
         let k = width / 1000
         Palette.paper.setFill()
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
@@ -40,9 +47,18 @@ enum PaperArt {
             v += 25
         }
 
-        if let img = pageImage {
-            let h = width * img.size.height / max(img.size.width, 1)
-            img.draw(in: CGRect(x: 0, y: 0, width: width, height: h))
+        var top: Double = 0
+        for p in pages {
+            let r = CGRect(x: 0, y: CGFloat(top) * k, width: width, height: CGFloat(p.h) * k)
+            if clip == nil || clip!.intersects(r) {
+                if let img = p.image {
+                    UIColor.white.setFill(); ctx.fill(r)
+                    img.draw(in: r)
+                } else {
+                    UIColor(white: 1, alpha: 0.5).setFill(); ctx.fill(r)
+                }
+            }
+            top += p.h + pageGap
         }
 
         prims(question.fig ?? [], color: Palette.figure, k: k, ctx: ctx)
@@ -135,23 +151,55 @@ enum PaperArt {
     }
 }
 
-/// The view behind the ink.
+/// Tiles appear at once instead of fading in.
+final class FastTiledLayer: CATiledLayer {
+    override class func fadeDuration() -> CFTimeInterval { 0 }
+}
+
+/// One stacked page: its picture (nil while loading) and height in units.
+struct PageArt {
+    var image: UIImage?
+    var h: Double
+}
+
+/// The view behind the ink. Tiled, so very long notes don't use huge amounts of memory.
 final class PaperBackgroundView: UIView {
-    var question = Question() { didSet { setNeedsDisplay() } }
-    var feedback: Feedback? { didSet { setNeedsDisplay() } }
-    var pageImage: UIImage? { didSet { setNeedsDisplay() } }
+    override class var layerClass: AnyClass { FastTiledLayer.self }
+
+    private let lock = NSLock()
+    private var snapshot = (question: Question(), feedback: Feedback?.none, pages: [PageArt]())
+
+    var question: Question { get { read().question } set { write { $0.question = newValue } } }
+    var feedback: Feedback? { get { read().feedback } set { write { $0.feedback = newValue } } }
+    var pages: [PageArt] { get { read().pages } set { write { $0.pages = newValue } } }
+
+    private func read() -> (question: Question, feedback: Feedback?, pages: [PageArt]) {
+        lock.lock(); defer { lock.unlock() }; return snapshot
+    }
+    private func write(_ f: (inout (question: Question, feedback: Feedback?, pages: [PageArt])) -> Void) {
+        lock.lock(); f(&snapshot); lock.unlock()
+        setNeedsDisplay()
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         isOpaque = true
         contentMode = .redraw
         isUserInteractionEnabled = false
+        if let t = layer as? CATiledLayer {
+            t.tileSize = CGSize(width: 1024, height: 1024)
+            t.levelsOfDetail = 1
+        }
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    // CATiledLayer calls this on background threads, one tile at a time.
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
-        PaperArt.draw(in: ctx, width: bounds.width, height: bounds.height,
-                      question: question, feedback: feedback, pageImage: pageImage)
+        let s = read()
+        let b = layer.bounds
+        ctx.clip(to: rect)
+        PaperArt.draw(in: ctx, width: b.width, height: b.height,
+                      question: s.question, feedback: s.feedback, pages: s.pages, clip: rect)
     }
 }

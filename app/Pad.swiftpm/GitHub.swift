@@ -75,6 +75,51 @@ struct GitHub {
         }
     }
 
+    private func json(_ data: Data) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    /// Write several files in ONE commit. Returns path -> new blob sha.
+    @discardableResult
+    func commit(_ files: [String: Data], message: String) async throws -> [String: String] {
+        func once() async throws -> [String: String] {
+            let ref = json(try await request(url("git/ref/heads/\(branch)")))
+            guard let head = (ref["object"] as? [String: Any])?["sha"] as? String else {
+                throw GitHubError(status: 0, message: "no branch \(branch)")
+            }
+            let commitObj = json(try await request(url("git/commits/\(head)")))
+            guard let baseTree = (commitObj["tree"] as? [String: Any])?["sha"] as? String else {
+                throw GitHubError(status: 0, message: "no tree")
+            }
+            var shas: [String: String] = [:]
+            var entries: [[String: Any]] = []
+            for (path, data) in files {
+                let body = try JSONSerialization.data(withJSONObject: ["content": data.base64EncodedString(), "encoding": "base64"])
+                let blob = json(try await request(url("git/blobs"), method: "POST", body: body))
+                guard let sha = blob["sha"] as? String else { throw GitHubError(status: 0, message: "blob failed") }
+                shas[path] = sha
+                entries.append(["path": path, "mode": "100644", "type": "blob", "sha": sha])
+            }
+            let treeBody = try JSONSerialization.data(withJSONObject: ["base_tree": baseTree, "tree": entries])
+            guard let tree = json(try await request(url("git/trees"), method: "POST", body: treeBody))["sha"] as? String else {
+                throw GitHubError(status: 0, message: "tree failed")
+            }
+            let cBody = try JSONSerialization.data(withJSONObject: ["message": message, "tree": tree, "parents": [head]])
+            guard let newCommit = json(try await request(url("git/commits"), method: "POST", body: cBody))["sha"] as? String else {
+                throw GitHubError(status: 0, message: "commit failed")
+            }
+            let refBody = try JSONSerialization.data(withJSONObject: ["sha": newCommit, "force": false])
+            _ = try await request(url("git/refs/heads/\(branch)"), method: "PATCH", body: refBody)
+            return shas
+        }
+        do {
+            return try await once()
+        } catch let e as GitHubError where e.status == 422 || e.status == 409 {
+            // Someone (Claude) pushed in between: build the commit again on top of theirs.
+            return try await once()
+        }
+    }
+
     /// Create or replace a file. Returns the new blob sha.
     @discardableResult
     func put(_ path: String, _ content: Data, message: String, sha: String?) async throws -> String {

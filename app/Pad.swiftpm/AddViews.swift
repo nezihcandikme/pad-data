@@ -2,10 +2,13 @@ import SwiftUI
 import PDFKit
 import UniformTypeIdentifiers
 
-/// Import a homework PDF: every page becomes a question you solve on top of.
+/// Import a PDF. Homework: every page becomes a question. Notes or slides: one note with all pages.
 struct ImportPDFView: View {
+    enum Mode: String, Identifiable { case homework, notes; var id: String { rawValue } }
+
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) private var dismiss
+    let mode: Mode
     var onDone: (String) -> Void
 
     @State private var picking = false
@@ -27,7 +30,7 @@ struct ImportPDFView: View {
                 }
                 Section("Details") {
                     SubjectField(subject: $subject)
-                    TextField("Title, e.g. Physics HW 7", text: $title)
+                    TextField(mode == .homework ? "Title, e.g. Physics HW 7" : "Title, e.g. Lecture 12 · Momentum", text: $title)
                 }
                 if let doc {
                     Section("Pages (\(chosen.count) of \(doc.pageCount))") {
@@ -44,13 +47,13 @@ struct ImportPDFView: View {
                 if !progress.isEmpty { Text(progress).foregroundStyle(Theme.mute) }
                 if let error { Text(error).foregroundStyle(Theme.red) }
             }
-            .navigationTitle("Import homework")
+            .navigationTitle(mode == .homework ? "Import homework" : "Import slides or notes")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(working) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Import") { Task { await importPages() } }
-                        .disabled(doc == nil || chosen.isEmpty || working)
+                    Button("Import") { Task { await run() } }
+                        .disabled(doc == nil || chosen.isEmpty || subject.isEmpty || working)
                 }
             }
             .fileImporter(isPresented: $picking, allowedContentTypes: [.pdf]) { result in
@@ -69,39 +72,60 @@ struct ImportPDFView: View {
         }
     }
 
-    private func importPages() async {
+    /// A page as a JPEG 1400 px wide, and its height in page units.
+    private func render(_ page: PDFPage) -> (Data, Double)? {
+        let b = page.bounds(for: .mediaBox)
+        let ratio = b.height / max(b.width, 1)
+        let img = page.thumbnail(of: CGSize(width: 1400, height: 1400 * ratio), for: .mediaBox)
+        guard let jpg = img.jpegData(compressionQuality: 0.72) else { return nil }
+        return (jpg, 1000 * Double(ratio))
+    }
+
+    private func run() async {
         guard let doc else { return }
         working = true
         error = nil
-        let base = "h-\(ISO.stamp())"
-        var firstID: String?
+        let base = "\(mode == .homework ? "h" : "n")-\(ISO.stamp())"
         let pages = chosen.sorted()
-        for (n, i) in pages.enumerated() {
-            guard let page = doc.page(at: i) else { continue }
-            progress = "Uploading page \(n + 1) of \(pages.count)…"
-            let b = page.bounds(for: .mediaBox)
-            let size = CGSize(width: 1400, height: 1400 * b.height / max(b.width, 1))
-            let img = page.thumbnail(of: size, for: .mediaBox)
-            guard let jpg = img.jpegData(compressionQuality: 0.75) else { continue }
-            let pageH = 1000 * Double(b.height / max(b.width, 1))
-            let id = "\(base)-p\(i + 1)"
-            let q = Question(subject: subject.isEmpty ? "Homework" : subject,
-                             topic: pages.count > 1 ? "Page \(i + 1)" : nil,
-                             title: title.isEmpty ? "Page \(i + 1)" : "\(title) · p\(i + 1)",
-                             text: nil, fig: nil, h: pageH + 700, page: "page.jpg", pageH: pageH,
-                             created: ISO.now() + String(format: "-%03d", 999 - n), source: "import")
-            do {
-                try await store.addItem(id: id, question: q, pageJPEG: jpg)
-                if firstID == nil { firstID = id }
-            } catch {
-                self.error = error.localizedDescription
-                working = false
-                return
+        do {
+            if mode == .notes {
+                var files: [String: Data] = [:]
+                var refs: [PageRef] = []
+                for (n, i) in pages.enumerated() {
+                    progress = "Preparing page \(n + 1) of \(pages.count)…"
+                    guard let page = doc.page(at: i), let r = render(page) else { continue }
+                    let (jpg, h) = r
+                    let name = "page-\(n + 1).jpg"
+                    files[name] = jpg
+                    refs.append(PageRef(file: name, h: h))
+                }
+                progress = "Uploading…"
+                var q = Question(subject: subject, title: title.isEmpty ? fileName : title, created: ISO.now(), source: "import")
+                q.kind = "note"
+                q.pages = refs
+                try await store.addItem(id: base, question: q, files: files)
+                onDone(base)
+            } else {
+                var first: String?
+                for (n, i) in pages.enumerated() {
+                    progress = "Uploading page \(n + 1) of \(pages.count)…"
+                    guard let page = doc.page(at: i), let r = render(page) else { continue }
+                    let (jpg, h) = r
+                    let id = "\(base)-p\(i + 1)"
+                    var q = Question(subject: subject, title: title.isEmpty ? "Page \(i + 1)" : "\(title) · p\(i + 1)",
+                                     created: ISO.now() + String(format: "-%03d", 999 - n), source: "import")
+                    q.pages = [PageRef(file: "page.jpg", h: h)]
+                    try await store.addItem(id: id, question: q, files: ["page.jpg": jpg])
+                    if first == nil { first = id }
+                }
+                if let first { onDone(first) }
             }
+            working = false
+            dismiss()
+        } catch {
+            self.error = error.localizedDescription
+            working = false
         }
-        working = false
-        if let firstID { onDone(firstID) }
-        dismiss()
     }
 }
 
@@ -123,10 +147,13 @@ struct PageThumb: View {
     }
 }
 
-/// Type a question yourself.
-struct NewQuestionView: View {
+/// A blank notebook for lesson notes, or a question you type yourself.
+struct NewItemView: View {
+    enum Kind: String, Identifiable { case notebook, question; var id: String { rawValue } }
+
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) private var dismiss
+    let kind: Kind
     var onDone: (String) -> Void
 
     @State private var subject = ""
@@ -141,34 +168,39 @@ struct NewQuestionView: View {
             Form {
                 Section("Details") {
                     SubjectField(subject: $subject)
+                    TextField(kind == .notebook ? "Title, e.g. Physics · Dec 15 lesson" : "Title (optional)", text: $title)
                     TextField("Topic (optional)", text: $topic)
-                    TextField("Title (optional)", text: $title)
                 }
-                Section("Question") {
-                    TextEditor(text: $text).frame(minHeight: 160)
+                if kind == .question {
+                    Section("Question") { TextEditor(text: $text).frame(minHeight: 160) }
                 }
                 if let error { Text(error).foregroundStyle(Theme.red) }
             }
-            .navigationTitle("New question")
+            .navigationTitle(kind == .notebook ? "New notebook" : "New question")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Add") { Task { await add() } }
-                        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || working)
+                    Button(kind == .notebook ? "Create" : "Add") { Task { await add() } }
+                        .disabled(!ready || working)
                 }
             }
         }
     }
 
+    private var ready: Bool {
+        guard !subject.isEmpty else { return false }
+        return kind == .notebook ? !title.isEmpty : !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private func add() async {
         working = true
-        let id = "m-\(ISO.stamp())"
-        let q = Question(subject: subject.isEmpty ? "Other" : subject, topic: topic.isEmpty ? nil : topic,
-                         title: title.isEmpty ? nil : title, text: text, fig: nil, h: 1600,
-                         page: nil, pageH: nil, created: ISO.now(), source: "me")
+        let id = "\(kind == .notebook ? "n" : "m")-\(ISO.stamp())"
+        var q = Question(subject: subject, topic: topic.isEmpty ? nil : topic, title: title.isEmpty ? nil : title,
+                         created: ISO.now(), source: "me")
+        if kind == .notebook { q.kind = "note"; q.h = 2800 } else { q.text = text; q.h = 1600 }
         do {
-            try await store.addItem(id: id, question: q, pageJPEG: nil)
+            try await store.addItem(id: id, question: q, files: [:])
             onDone(id)
             dismiss()
         } catch {
@@ -178,28 +210,27 @@ struct NewQuestionView: View {
     }
 }
 
-/// Text field with quick picks from subjects you already have.
+/// Folder picker: the four main folders plus any others, or type a new one.
 struct SubjectField: View {
     @EnvironmentObject var store: Store
     @Binding var subject: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("Subject, e.g. PreCalc", text: $subject)
-            let picks = store.subjects.filter { $0 != subject }
-            if !picks.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack {
-                        ForEach(picks, id: \.self) { s in
-                            Button(s) { subject = s }
-                                .font(.caption)
-                                .padding(.horizontal, 10).padding(.vertical, 4)
-                                .overlay(Capsule().stroke(Theme.ink.opacity(0.25)))
-                                .buttonStyle(.plain)
-                        }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack {
+                    ForEach(store.folders, id: \.self) { s in
+                        Button(s) { subject = s }
+                            .font(.subheadline)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(subject == s ? Theme.ink : Color.clear, in: Capsule())
+                            .foregroundStyle(subject == s ? Theme.paper : Theme.ink)
+                            .overlay(Capsule().stroke(Theme.ink.opacity(0.25)))
+                            .buttonStyle(.plain)
                     }
                 }
             }
+            TextField("Folder", text: $subject)
         }
     }
 }

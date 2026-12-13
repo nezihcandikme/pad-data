@@ -47,6 +47,14 @@ struct Question: Codable, Hashable {
     var pageH: Double?        // height of that image in page units
     var created: String?      // ISO date, used for ordering
     var source: String?       // "claude" | "import" | "me"
+    var kind: String?         // "question" (default) | "note"
+    var pages: [PageRef]?     // several page images stacked down the paper (notes, slides)
+}
+
+/// One page image inside an item folder, `h` = its height in page units.
+struct PageRef: Codable, Hashable {
+    var file: String
+    var h: Double
 }
 
 /// items/<id>/work.json — written by the app
@@ -57,6 +65,7 @@ struct Work: Codable, Hashable {
     var h: Double?
     var strokes: Int?
     var updated: String?
+    var views: Int?           // how many view-N.jpg pictures were sent
 
     init() {}
 
@@ -68,6 +77,7 @@ struct Work: Codable, Hashable {
         h = try? c.decode(Double.self, forKey: .h)
         strokes = try? c.decode(Int.self, forKey: .strokes)
         updated = try? c.decode(String.self, forKey: .updated)
+        views = try? c.decode(Int.self, forKey: .views)
     }
 }
 
@@ -85,12 +95,30 @@ struct Item: Identifiable, Hashable {
     var feedback: Feedback?
 
     var subject: String { (question.subject?.isEmpty == false ? question.subject! : "Other") }
+
+    /// Which sidebar folder this question lives in.
+    var folder: String {
+        let s = subject.lowercased()
+        if s.contains("calc") || s.contains("math") { return "PreCalc" }
+        if s.contains("phys") { return "Physics" }
+        if s.contains("chem") { return "Chem" }
+        if s.contains("bio") { return "Bio" }
+        return subject
+    }
     var title: String {
         if let t = question.title, !t.isEmpty { return t }
         let first = (question.text ?? "").split(separator: "\n").first.map(String.init) ?? ""
         return first.isEmpty ? id : String(first.prefix(60))
     }
     var isDone: Bool { work?.done ?? false }
+    var isNote: Bool { question.kind == "note" }
+
+    /// All page images, top to bottom (a single imported page counts too).
+    var pageRefs: [PageRef] {
+        if let p = question.pages, !p.isEmpty { return p }
+        if let f = question.page { return [PageRef(file: f, h: question.pageH ?? 1400)] }
+        return []
+    }
 }
 
 enum ISO {
