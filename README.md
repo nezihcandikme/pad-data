@@ -4,10 +4,10 @@ Data for the Pad iPad app. Each question lives in `items/<id>/`:
 
 | file | written by | what |
 |---|---|---|
-| `question.json` | Claude or the app | subject, topic, title, text, `fig` (drawing primitives), `h` (paper height) |
-| `page.jpg` | app | an imported homework page, drawn under the ink |
+| `question.json` | Claude or the app | subject (= folder), `kind` (question / note), topic, title, text, `fig` (drawing primitives), `pages` ([{file,h,v}] page pictures), `h` (paper height) |
+| `page-N.jpg`, `page.jpg` | Claude or the app | page pictures (notes, slides, homework), drawn under the ink |
 | `solution.drawing` | app | PencilKit ink, in page units (paper width = 1000) |
-| `solution.jpg` | app | picture of the whole page with the ink, for Claude to read |
+| `view-N.jpg` | app | pictures of the paper with the ink (1600-unit slices), sent on Done / when leaving a note |
 | `work.json` | app | seconds spent, done, final answer |
 | `feedback.json` | Claude | `text`, `verdict` (correct / partial / wrong), `red` (red-ink primitives) |
 
