@@ -34,7 +34,7 @@ final class Store: ObservableObject {
         return Store.mainFolders + extra
     }
 
-    func items(in folder: String) -> [Item] {
+    func itemsIn(_ folder: String) -> [Item] {
         let list = items.filter { $0.folder == folder }
         return list.filter { !$0.isDone } + list.filter { $0.isDone }
     }

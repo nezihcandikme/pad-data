@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// One question (with timer and Done) or one note (notes, slides, Claude's cheat sheets).
 struct QuestionView: View {

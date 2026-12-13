@@ -52,7 +52,7 @@ struct ContentView: View {
     private var sidebar: some View {
         List(selection: $selection) {
             ForEach(store.folders, id: \.self) { folder in
-                let all = store.items(in: folder)
+                let all = store.itemsIn(folder)
                 let notes = all.filter(\.isNote)
                 let questions = all.filter { !$0.isNote }
                 let todo = questions.filter { !$0.isDone }.count
