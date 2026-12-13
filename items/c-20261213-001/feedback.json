@@ -1,0 +1,32 @@
+{
+ "verdict": "partial",
+ "text": "(a) y = −(x − 2)² + 4 ✓ — next time show why a = −1: plug in (0, 0) → 0 = 4a + 4.\n(b) Domain ✓. Range should be (−∞, 4] — the top value 4 is actually reached at x = 2, so use a square bracket.\n(c) x = 1, 3 ✓. Small copy slip: you wrote (x − 1) once, then fixed it. Faster route: (x − 2)² = 1 → x − 2 = ±1, no expanding needed.",
+ "red": [
+  {
+   "k": "circle",
+   "x": 893,
+   "y": 344,
+   "r": 28
+  },
+  {
+   "k": "text",
+   "x": 700,
+   "y": 402,
+   "t": "4 is reached → use  ]",
+   "size": 18
+  },
+  {
+   "k": "circle",
+   "x": 757,
+   "y": 905,
+   "r": 34
+  },
+  {
+   "k": "text",
+   "x": 872,
+   "y": 902,
+   "t": "x − 2,\nnot x − 1",
+   "size": 16
+  }
+ ]
+}
