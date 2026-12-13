@@ -29,18 +29,30 @@ struct ContentView: View {
             if selection == nil { selection = store.items.first(where: { !$0.isDone && !$0.isNote })?.id }
         }
         .task(id: phase) {
-            // Look for new questions, notes and feedback every 15 s while the app is open.
+            // Watch for Claude's changes every 2 s while the app is open (free when nothing changed).
             guard phase == .active else { return }
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
-                await store.refresh()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                await store.poll()
             }
         }
         .onChange(of: store.newestID) { _, new in
             guard let new, let item = store.items.first(where: { $0.id == new }) else { return }
             open.insert(item.folder)
             let current = store.items.first(where: { $0.id == selection })
-            if current == nil || current!.isDone { selection = new }
+            if current == nil || current!.isDone || current!.isNote { selection = new }
+        }
+        .onChange(of: store.liveTick) { _, _ in
+            // Claude is updating a cheat sheet during a lesson: bring it to the front,
+            // unless you are in the middle of a question.
+            guard let id = store.liveNoteID, let item = store.items.first(where: { $0.id == id }) else { return }
+            open.insert(item.folder)
+            let current = store.items.first(where: { $0.id == selection })
+            if current == nil || current!.isDone || current!.isNote { selection = id }
+        }
+        .onChange(of: store.items.map(\.id)) { _, ids in
+            // an item Claude removed disappears from the screen too
+            if let s = selection, !ids.contains(s) { selection = nil }
         }
     }
 

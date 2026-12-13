@@ -38,6 +38,24 @@ struct GitHub {
         return data
     }
 
+    /// Cheap check for new commits. With the last ETag, an unchanged branch answers 304,
+    /// which GitHub doesn't count against the rate limit, so this can run every few seconds.
+    func head(etag: String?) async throws -> (sha: String?, etag: String?) {
+        var r = URLRequest(url: url("git/ref/heads/\(branch)"))
+        r.cachePolicy = .reloadIgnoringLocalCacheData
+        r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        r.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        if let etag { r.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+        let (data, resp) = try await URLSession.shared.data(for: r)
+        let http = resp as? HTTPURLResponse
+        if http?.statusCode == 304 { return (nil, etag) }
+        guard let code = http?.statusCode, (200..<300).contains(code) else {
+            throw GitHubError(status: http?.statusCode ?? 0, message: "head check failed")
+        }
+        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        return ((obj["object"] as? [String: Any])?["sha"] as? String, http?.value(forHTTPHeaderField: "ETag"))
+    }
+
     /// Every file in the branch: path -> blob sha.
     func tree() async throws -> [String: String] {
         let data = try await request(url("git/trees/\(branch)", query: "?recursive=1"))

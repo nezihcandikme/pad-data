@@ -55,6 +55,7 @@ struct Question: Codable, Hashable {
 struct PageRef: Codable, Hashable {
     var file: String
     var h: Double
+    var v: String?            // content hash: a changed page gets a new v, so the app reloads it
 }
 
 /// items/<id>/work.json — written by the app

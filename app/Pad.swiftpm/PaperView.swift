@@ -119,11 +119,19 @@ final class PaperModel: NSObject, ObservableObject, PKCanvasViewDelegate {
         if question != self.question { self.question = question; background.question = question }
         if feedback != self.feedback { self.feedback = feedback; background.feedback = feedback }
         if newRefs != pageRefs {
+            let old = pageRefs
             pageRefs = newRefs
             background.pages = newRefs.map { PageArt(image: nil, h: $0.h) }
             heightUnits = max(heightUnits, minHeight())
             resizePaper()
             Task { await loadPages() }
+            // glide to the first page that is new or changed, so you see what Claude just added
+            let first = newRefs.indices.first { $0 >= old.count || old[$0] != newRefs[$0] }
+            if let first, first > 0, k > 0 {
+                let top = newRefs.prefix(first).reduce(0.0) { $0 + $1.h + PaperArt.pageGap }
+                let y = min(CGFloat(top) * k, max(0, canvas.contentSize.height - canvas.bounds.height))
+                canvas.setContentOffset(CGPoint(x: 0, y: y), animated: true)
+            }
         }
     }
 

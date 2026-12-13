@@ -9,7 +9,9 @@ final class Store: ObservableObject {
     @Published var status: String = ""
     @Published var syncing = false
     @Published var lastError: String?
-    @Published var newestID: String?          // set when a new question from Claude arrives
+    @Published var newestID: String?          // set when a new question or note from Claude arrives
+    @Published var liveNoteID: String?        // set when Claude updates one of its notes (live cheat sheet)
+    @Published var liveTick = 0               // bumps on every live update, so the same id fires again
 
     @AppStorage("owner") var owner = "nezihcandikme"
     @AppStorage("repo") var repo = "pad-data"
@@ -26,6 +28,23 @@ final class Store: ObservableObject {
     private var knownIDs: Set<String> = []
     private var firstLoad = true
     private var submitChain: Task<Void, Never>?
+    private var headSHA: String?
+    private var headETag: String?
+
+    /// Called every 2 s while the app is open: refresh only when the branch moved.
+    func poll() async {
+        guard isConfigured, !syncing else { return }
+        do {
+            let h = try await gh.head(etag: headETag)
+            headETag = h.etag
+            if let sha = h.sha, sha != headSHA {
+                headSHA = sha
+                await refresh()
+            }
+        } catch {
+            // stay quiet; the next poll retries
+        }
+    }
 
     // MARK: folders
 
@@ -115,6 +134,7 @@ final class Store: ObservableObject {
         defer { syncing = false }
         do {
             let tree = try await gh.tree()
+            let oldShas = shas
             shas = tree
             var ids = Set<String>()
             for p in tree.keys where p.hasPrefix("items/") {
@@ -136,6 +156,11 @@ final class Store: ObservableObject {
             out.sort { ($0.question.created ?? $0.id) > ($1.question.created ?? $1.id) }
             if !firstLoad, let newest = out.first(where: { !knownIDs.contains($0.id) && $0.question.source == "claude" }) {
                 newestID = newest.id
+            } else if !firstLoad, let live = out.first(where: {
+                $0.isNote && $0.question.source == "claude" && knownIDs.contains($0.id)
+                    && oldShas["items/\($0.id)/question.json"] != tree["items/\($0.id)/question.json"] }) {
+                liveNoteID = live.id
+                liveTick += 1
             }
             knownIDs = Set(out.map(\.id))
             firstLoad = false
